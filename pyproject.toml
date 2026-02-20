@@ -15,4 +15,5 @@ dependencies = [
     "qiskit>=2.3.0",
     "qiskit-aer>=0.17.2",
     "quimb>=1.8.4",
+    "torch>=2.0.0",
 ]

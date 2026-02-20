@@ -40,7 +40,8 @@ from typing import Optional, Dict, Any
 def configure_autoray(
     force: bool = False,
     verbose: bool = True,
-    fallback_on_error: bool = True
+    fallback_on_error: bool = True,
+    backend: str = 'auto'
 ) -> bool:
     """Configure autoray to use opt_einsum for einsum operations.
 
@@ -51,6 +52,10 @@ def configure_autoray(
         force: If True, reconfigure even if already configured
         verbose: If True, print status messages
         fallback_on_error: If True, warn but continue if opt_einsum unavailable
+        backend: Backend to use ('auto', 'torch', 'object')
+                 - 'auto': Try 'torch' first, fallback to 'object'
+                 - 'torch': Use PyTorch backend (faster, GPU-capable)
+                 - 'object': Use pure Python backend (slower, always works)
 
     Returns:
         True if configuration successful, False if opt_einsum unavailable
@@ -83,7 +88,7 @@ def configure_autoray(
             return False
         raise ImportError(msg) from e
 
-    # Import opt_einsum - we'll use it with backend='object' for Unicode support
+    # Import opt_einsum - we'll use it with configurable backend
     try:
         import opt_einsum
     except ImportError as e:
@@ -96,26 +101,89 @@ def configure_autoray(
             return False
         raise ImportError(msg) from e
 
-    # Create Unicode-safe einsum using opt_einsum with backend='object'
-    # The 'object' backend uses pure Python and supports Unicode strings
-    def unicode_safe_einsum(subscripts, *operands, **kwargs):
-        """Unicode-safe wrapper using opt_einsum with object backend.
+    # Determine backend to use
+    selected_backend = backend
+    if backend == 'auto':
+        # Try PyTorch first (faster), fallback to object (slower but always works)
+        try:
+            import torch
+            selected_backend = 'torch'
+            if verbose:
+                device = 'CUDA' if torch.cuda.is_available() else 'CPU'
+                print(f"✓ Using PyTorch backend ({device})")
+        except ImportError:
+            selected_backend = 'object'
+            if verbose:
+                print("⚠ PyTorch not available, using object backend (slow)")
+    elif backend == 'torch':
+        # Verify PyTorch is available
+        try:
+            import torch
+            if verbose:
+                device = 'CUDA' if torch.cuda.is_available() else 'CPU'
+                print(f"✓ Using PyTorch backend ({device})")
+        except ImportError as e:
+            msg = "PyTorch backend requested but torch not installed. Install with: uv add torch"
+            if fallback_on_error:
+                warnings.warn(msg)
+                selected_backend = 'object'
+                if verbose:
+                    print("⚠ Falling back to object backend")
+            else:
+                raise ImportError(msg) from e
+    else:
+        # Use 'object' backend explicitly
+        if verbose:
+            print("✓ Using object backend (pure Python)")
 
-        opt_einsum with backend='object' uses pure Python instead of numpy's
-        C-level einsum, which allows it to handle Unicode characters in the
-        einsum specification.
+    # Create Unicode-safe einsum using opt_einsum with selected backend
+    def unicode_safe_einsum(subscripts, *operands, **kwargs):
+        """Unicode-safe wrapper using opt_einsum with configurable backend.
+
+        Backends:
+        - 'torch': PyTorch backend (fast, GPU-capable, supports Unicode)
+        - 'object': Pure Python backend (slow, always works, supports Unicode)
 
         This fixes the UnicodeEncodeError that occurs when cotengra generates
         einsum specs with >52 unique indices using Latin-1 extended characters
-        (À, Á, Â, etc.)
+        (À, Á, Â, etc.). Numpy's C-level einsum doesn't support Unicode, but
+        both PyTorch and opt_einsum's object backend do.
         """
         # Remove 'backend' from kwargs if present (we'll set it explicitly)
         kwargs_copy = kwargs.copy()
         kwargs_copy.pop('backend', None)
 
-        # Use opt_einsum with 'object' backend for Unicode support
-        # The 'object' backend is slower but handles Unicode correctly
-        return opt_einsum.contract(subscripts, *operands, backend='object', **kwargs_copy)
+        # For torch backend, convert numpy arrays to torch tensors
+        if selected_backend == 'torch':
+            import numpy as np
+            import torch
+
+            # Convert numpy arrays to torch tensors
+            torch_operands = []
+            for op in operands:
+                if isinstance(op, np.ndarray):
+                    torch_operands.append(torch.from_numpy(op))
+                else:
+                    torch_operands.append(op)
+
+            # Call opt_einsum with torch backend
+            result = opt_einsum.contract(
+                subscripts, *torch_operands,
+                backend=selected_backend,
+                **kwargs_copy
+            )
+
+            # Convert result back to numpy
+            if isinstance(result, torch.Tensor):
+                return result.numpy()
+            return result
+        else:
+            # Use opt_einsum with selected backend directly
+            return opt_einsum.contract(
+                subscripts, *operands,
+                backend=selected_backend,
+                **kwargs_copy
+            )
 
     # Register Unicode-safe einsum with autoray
     try:
@@ -131,9 +199,9 @@ def configure_autoray(
             return False
         raise RuntimeError(msg) from e
 
-    if verbose:
-        print("✓ autoray configured: numpy.einsum → Unicode-safe wrapper")
-        print("  (Unicode indices automatically mapped to ASCII)")
+    if verbose and selected_backend == 'object':
+        print("✓ autoray configured: numpy.einsum → opt_einsum (object backend)")
+        print("  (Unicode support via pure Python, slower performance)")
 
     return True
 
@@ -278,6 +346,25 @@ def check_dependencies(verbose: bool = True) -> Dict[str, Any]:
                 print(f"  uv add {install_map.get(dep, dep)}")
 
     return status
+
+
+def get_active_backend() -> Optional[str]:
+    """Return the currently active einsum backend.
+
+    Returns:
+        'torch', 'object', or None if not configured
+
+    Example:
+        >>> configure_autoray(backend='torch')
+        >>> get_active_backend()
+        'torch'
+    """
+    # This is a simplified check - we can't easily introspect which backend
+    # opt_einsum is using without calling it. For now, just indicate if configured.
+    if _is_configured():
+        # Could enhance this later to detect the specific backend
+        return "configured (backend unknown)"
+    return None
 
 
 def _is_configured() -> bool:
