@@ -49,6 +49,16 @@ import numpy as np
 from typing import Dict, List, Any, Optional, Tuple
 from qiskit import QuantumCircuit
 
+# Check tqdm availability
+try:
+    from tqdm import tqdm
+    TQDM_AVAILABLE = True
+except ImportError:
+    # Graceful fallback if tqdm not installed
+    def tqdm(iterable, **kwargs):
+        return iterable
+    TQDM_AVAILABLE = False
+
 # Check quimb availability (reuse from mps_verification)
 try:
     from quimb.tensor.circuit import CircuitMPS
@@ -418,10 +428,17 @@ def derandomized_pauli_shadow(
     mps_base = qiskit_to_mps(qc, max_bond=max_bond, return_circuit_mps=True)
     print(f"Base MPS ready (bond dim: χ={max_bond})")
 
-    for snapshot_idx in range(n_snapshots):
-        if snapshot_idx % 500 == 0:
-            print(f"  Snapshot {snapshot_idx}/{n_snapshots}...")
+    # Progress bar for snapshot loop
+    snapshot_iterator = tqdm(
+        range(n_snapshots),
+        desc="  Snapshots",
+        unit="snapshot",
+        leave=False,
+        disable=not TQDM_AVAILABLE,
+        bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]'
+    )
 
+    for snapshot_idx in snapshot_iterator:
         # Step 1: Select measurement basis
         if use_random_bases:
             # Random Pauli basis

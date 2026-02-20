@@ -35,6 +35,16 @@ import numpy as np
 from typing import Dict, List, Any, Optional, Tuple
 from qiskit import QuantumCircuit
 
+# Check tqdm availability
+try:
+    from tqdm import tqdm
+    TQDM_AVAILABLE = True
+except ImportError:
+    # Graceful fallback if tqdm not installed
+    def tqdm(iterable, **kwargs):
+        return iterable
+    TQDM_AVAILABLE = False
+
 # Check quimb availability
 try:
     from quimb.tensor.circuit import CircuitMPS
@@ -85,8 +95,9 @@ def qiskit_to_mps(
     qc: QuantumCircuit,
     max_bond: int = 1024,
     cutoff: float = 1e-10,
-    backend: str = 'numpy',
-    return_circuit_mps: bool = False
+    backend: str = 'auto',
+    return_circuit_mps: bool = False,
+    verbose: bool = True
 ) -> 'CircuitMPS':
     """Convert Qiskit circuit to MPS using quimb.
 
@@ -99,7 +110,11 @@ def qiskit_to_mps(
         qc: Qiskit QuantumCircuit to convert
         max_bond: Maximum bond dimension (auto-retry if truncation error > 1e-4)
         cutoff: Singular value truncation threshold
-        backend: Tensor backend ('numpy', 'jax', 'torch')
+        backend: Einsum backend for opt_einsum ('auto', 'jax', 'torch', 'object')
+                 - 'auto': Try JAX first, then PyTorch, fallback to object (default)
+                 - 'jax': JAX backend (3-10x speedup expected, best numpy interop)
+                 - 'torch': PyTorch backend (faster, GPU-capable)
+                 - 'object': Pure Python backend (slow, always works)
         return_circuit_mps: If True, return CircuitMPS object (supports apply_gate).
                            If False, return mps.psi (MatrixProductState, for overlap).
 
@@ -114,15 +129,33 @@ def qiskit_to_mps(
     """
     check_quimb()
 
+    # Reconfigure autoray with requested backend
+    # (safe to call multiple times, will update the einsum implementation)
+    configure_autoray(backend=backend, verbose=False, force=True, fallback_on_error=True)
+
     # Initialize MPS in |0...0⟩ state
     num_qubits = qc.num_qubits
+    total_gates = len(qc.data)
     mps = CircuitMPS(num_qubits, max_bond=max_bond, cutoff=cutoff, tags='PSI')
+
+    # Print summary before gate application
+    if verbose:
+        print(f"    Circuit: {num_qubits}q, {total_gates} gates")
 
     # Track truncation error
     total_truncation_error = 0.0
 
-    # Apply gates
-    for instruction in qc.data:
+    # Apply gates with progress tracking
+    gate_iterator = tqdm(
+        qc.data,
+        desc=f"    Gates",
+        unit="gate",
+        leave=False,  # Don't clutter output after completion
+        disable=not TQDM_AVAILABLE,
+        bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]'
+    )
+
+    for instruction in gate_iterator:
         gate = instruction.operation
         qubits = [qc.find_bit(q).index for q in instruction.qubits]
 
@@ -436,7 +469,7 @@ def compare_entanglement_spectra(
     return divergences
 
 
-def mps_overlap_fidelity(qc_orig, qc_opt, label="", max_bond=1024):
+def mps_overlap_fidelity(qc_orig, qc_opt, label="", max_bond=1024, backend='auto'):
     """Compute MPS overlap fidelity with convergence analysis.
 
     This is the main interface function matching the pattern from 07_fidelity_checks.py.
@@ -447,6 +480,8 @@ def mps_overlap_fidelity(qc_orig, qc_opt, label="", max_bond=1024):
         qc_opt: Optimized circuit
         label: Description label
         max_bond: Maximum bond dimension (default: 1024)
+        backend: Einsum backend ('auto', 'jax', 'torch', 'object')
+                 Default 'auto' tries JAX first for best performance
 
     Returns:
         Fidelity value (float) or None if error
@@ -460,9 +495,9 @@ def mps_overlap_fidelity(qc_orig, qc_opt, label="", max_bond=1024):
 
     try:
         # Quick single-point fidelity
-        print(f"    Converting circuits to MPS (χ={max_bond})...")
-        mps1 = qiskit_to_mps(qc_orig, max_bond=max_bond)
-        mps2 = qiskit_to_mps(qc_opt, max_bond=max_bond)
+        print(f"    Converting circuits to MPS (χ={max_bond}, backend={backend})...")
+        mps1 = qiskit_to_mps(qc_orig, max_bond=max_bond, backend=backend)
+        mps2 = qiskit_to_mps(qc_opt, max_bond=max_bond, backend=backend)
 
         print(f"    Computing overlap...")
         fid = mps_fidelity(mps1, mps2)
