@@ -8,14 +8,15 @@
 
 ## Summary
 
-GPU backends (CUDA, cuTensorNet) do **not** improve MPS verification performance for our
-peaked circuits. The 'object' backend (pure Python + BLAS) is the best choice.
+All tested GPU backends are **slower** than CPU for our peaked circuits. The 'object'
+backend (pure Python + BLAS) remains the best choice.
 
-| Backend   | P6 (χ=64, per MPS) | vs object | Notes |
-|-----------|---------------------|-----------|-------|
-| `object`  | ~32 min             | 1.0x (baseline) | Recommended |
-| `cuda`    | ~40 min             | 0.8x (25% **slower**) | GPU overhead dominates |
-| `cuquantum` | N/A              | N/A | ASCII subscript limit (≤52 unique indices) |
+| Backend              | P6 (χ=64, per MPS build) | vs object | Notes |
+|----------------------|--------------------------|-----------|-------|
+| `object`             | ~32 min                  | 1.0x (baseline) | **Recommended** |
+| `cuda` (quimb)       | ~40 min                  | 0.8x (25% **slower**) | GPU kernel overhead dominates |
+| `cuTN NetworkState`  | ~13 hours (est.)         | ~0.04x (25× **slower**) | dist^3.4 scaling |
+| `cuquantum` (quimb)  | N/A                      | N/A | ASCII subscript limit (≤52 indices) |
 
 ---
 
@@ -116,12 +117,63 @@ Applied to: CZ, CNOT, SWAP, and all dense 2-qubit unitaries.
 
 ---
 
+---
+
+## cuTensorNet NetworkState Investigation (2026-02-20)
+
+### Hypothesis
+
+The quimb+cuda slowdown is caused by many small SWAP-chain SVDs (128×128 at χ=64).
+cuTensorNet's `NetworkState` API was expected to bypass SWAP chains entirely by treating
+the full circuit as a tensor network and contracting it directly to MPS form via GPU-native
+SVD (`gesvdj`). This was implemented in `experiments/lib/cutensornet_verification.py` and
+benchmarked in `experiments/20_cutensornet_benchmark.py`.
+
+### Scaling Measurement
+
+Test circuits: n qubits, n/2 gates, each with a CZ gate of distance n/2.
+
+| Circuit | Gates | Max CZ dist | `compute_output_state()` | Per-gate |
+|---------|-------|-------------|--------------------------|----------|
+| 10q     | 20    | 5           | 0.23s                    | 0.012s   |
+| 20q     | 50    | 10          | 6.22s                    | 0.124s   |
+| 30q     | 100   | 15          | 57.82s                   | 0.578s   |
+| 40q     | 200   | 20          | 246s                     | 1.23s    |
+
+**Log-log fit:** t/gate ≈ 5.1×10⁻⁵ × dist^**3.4**
+
+This is far worse than SWAP chains (O(dist) per gate at fixed χ).
+
+### P6 Extrapolation
+
+- Max CZ distance in P6: 46 qubits
+- Estimated time/gate at dist=46: ~22.8s
+- P6 gates: 2084
+- **Estimated MPS build time: ~13 hours per MPS build** (vs quimb: 32 min)
+- cuTN NetworkState is approximately **25× slower** than quimb+object for P6
+
+The P6 benchmark was killed after 103 minutes (still building first MPS, no output produced).
+
+### Root Cause
+
+`NetworkState.compute_output_state()` is documented as "MPS-based simulation" but scales
+as dist^3.4 per gate rather than the O(dist) expected from SWAP chains. Likely cause:
+cuTN performs expensive global tensor network optimization for each non-adjacent gate
+application — possibly computing the full contraction ordering per gate rather than a
+simple sequential update. The exact internal algorithm is not public.
+
+### Conclusion
+
+cuTensorNet NetworkState is unsuitable for circuits with long-range 2-qubit gates like P6.
+The quimb+object (SWAP-chain + BLAS CPU SVD) approach is ~25× faster for our use case.
+
+---
+
 ## Future Work
 
-If GPU acceleration is needed:
-1. **Direct cotengra contraction**: Find a way to handle long-range gates without SWAP chains
-   (e.g., use periodic MPS, or limit to circuits without long-range gates)
+If GPU acceleration is ever needed:
+1. **Low-level cuTN gate_split**: Use `cutn.gate_split()` directly for 2-site SVD on GPU
+   instead of the high-level NetworkState API — avoids NetworkState's super-linear overhead
 2. **TDVP-based simulation**: Time-Dependent Variational Principle directly on GPU
 3. **Matrix Product Operator (MPO) methods**: More GPU-friendly for circuit simulation
-4. **cuTensorNet native MPS**: cuquantum has native MPS simulation APIs that bypass the
-   SWAP-chain approach entirely (but requires circuit rewriting to quimb's format)
+4. **Circuit rewriting**: Avoid long-range gates entirely (qubit routing) before MPS sim
