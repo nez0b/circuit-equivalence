@@ -189,14 +189,20 @@ def qiskit_to_mps(
             mps.apply_gate(quimb_gate, qubits[0], contract=True)
 
         # Two-qubit gates
+        # Use 'auto-mps' contract mode: quimb's MPS-native gate application.
+        # For non-adjacent qubits, it uses SWAP operations to bring qubits
+        # adjacent, applies the gate locally, then restores positions. This
+        # avoids the OOM that 'contract=True' causes in quimb 1.12.1 +
+        # cotengra 0.7.5 for long-range gates (creates 50+ dim intermediates).
+        # NOTE: 'auto-mps' requires non-object-dtype arrays (numba constraint).
         elif gate_name in ['cx', 'cnot']:
-            mps.apply_gate('CNOT', qubits[0], qubits[1], contract=True)
+            mps.apply_gate('CNOT', qubits[0], qubits[1], contract='auto-mps')
 
         elif gate_name == 'cz':
-            mps.apply_gate('CZ', qubits[0], qubits[1], contract=True)
+            mps.apply_gate('CZ', qubits[0], qubits[1], contract='auto-mps')
 
         elif gate_name == 'swap':
-            mps.apply_gate('SWAP', qubits[0], qubits[1], contract=True)
+            mps.apply_gate('SWAP', qubits[0], qubits[1], contract='auto-mps')
 
         # Unsupported gates - apply as dense unitary
         else:
@@ -207,9 +213,9 @@ def qiskit_to_mps(
 
                 # Apply as dense gate (slower but general)
                 if len(qubits) == 1:
-                    mps.apply_gate(unitary, qubits[0], contract=True)
+                    mps.apply_gate(unitary, qubits[0], contract='auto-mps')
                 elif len(qubits) == 2:
-                    mps.apply_gate(unitary, qubits[0], qubits[1], contract=True)
+                    mps.apply_gate(unitary, qubits[0], qubits[1], contract='auto-mps')
                 else:
                     raise RuntimeError(
                         f"Gates with {len(qubits)} qubits not supported: {gate_name}"

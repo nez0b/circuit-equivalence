@@ -52,10 +52,12 @@ def configure_autoray(
         force: If True, reconfigure even if already configured
         verbose: If True, print status messages
         fallback_on_error: If True, warn but continue if opt_einsum unavailable
-        backend: Backend to use ('auto', 'jax', 'torch', 'object')
-                 - 'auto': Try 'jax' first, then 'torch', fallback to 'object'
+        backend: Backend to use ('auto', 'cuda', 'cuquantum', 'jax', 'torch', 'object')
+                 - 'auto': Try 'cuda' first, then 'cuquantum', 'torch', fallback to 'object'
+                 - 'cuda': Use PyTorch with CUDA GPU (fastest on GPU hardware)
+                 - 'cuquantum': Use cuTensorNet via cuquantum.tensornet (GPU, cuTensorNet optimized)
                  - 'jax': Use JAX backend (best interop, JIT compilation, 3-10x expected speedup)
-                 - 'torch': Use PyTorch backend (faster, GPU-capable)
+                 - 'torch': Use PyTorch backend (CPU only)
                  - 'object': Use pure Python backend (slower, always works)
 
     Returns:
@@ -105,23 +107,32 @@ def configure_autoray(
     # Determine backend to use
     selected_backend = backend
     if backend == 'auto':
-        # Try JAX first (best numpy interop), then PyTorch, fallback to object
+        # Priority: cuda (PyTorch GPU) → cuquantum → torch (CPU) → object
         try:
-            import jax
-            selected_backend = 'jax'
-            if verbose:
-                print("✓ Using JAX backend (best interop, JIT compilation)")
-        except ImportError:
+            import torch
+            if torch.cuda.is_available():
+                selected_backend = 'cuda'
+                if verbose:
+                    print(f"✓ Using CUDA backend ({torch.cuda.get_device_name(0)})")
+            else:
+                raise RuntimeError("CUDA not available")
+        except (ImportError, RuntimeError):
             try:
-                import torch
-                selected_backend = 'torch'
+                from cuquantum.tensornet import contract as _cq_contract  # noqa: F401
+                import cupy as _cp  # noqa: F401
+                selected_backend = 'cuquantum'
                 if verbose:
-                    device = 'CUDA' if torch.cuda.is_available() else 'CPU'
-                    print(f"✓ Using PyTorch backend ({device})")
+                    print("✓ Using cuTensorNet backend (cuquantum)")
             except ImportError:
-                selected_backend = 'object'
-                if verbose:
-                    print("⚠ JAX and PyTorch not available, using object backend (slow)")
+                try:
+                    import torch  # noqa: F811
+                    selected_backend = 'torch'
+                    if verbose:
+                        print("✓ Using PyTorch backend (CPU)")
+                except ImportError:
+                    selected_backend = 'object'
+                    if verbose:
+                        print("⚠ No accelerated backend available, using object backend (slow)")
     elif backend == 'jax':
         # Verify JAX is available
         try:
@@ -153,10 +164,87 @@ def configure_autoray(
                     print("⚠ Falling back to object backend")
             else:
                 raise ImportError(msg) from e
+    elif backend == 'cuda':
+        # Verify PyTorch + CUDA is available
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                msg = "CUDA not available (torch.cuda.is_available() returned False)"
+                if fallback_on_error:
+                    warnings.warn(msg + ", falling back to 'object'")
+                    selected_backend = 'object'
+                else:
+                    raise RuntimeError(msg)
+            elif verbose:
+                print(f"✓ Using CUDA backend ({torch.cuda.get_device_name(0)})")
+        except ImportError as e:
+            msg = "CUDA backend requested but torch not installed. Install with: uv add torch"
+            if fallback_on_error:
+                warnings.warn(msg)
+                selected_backend = 'object'
+                if verbose:
+                    print("⚠ Falling back to object backend")
+            else:
+                raise ImportError(msg) from e
+    elif backend == 'cuquantum':
+        # Verify cuquantum and cupy are available
+        try:
+            from cuquantum.tensornet import contract as _cq_contract  # noqa: F401
+            import cupy as _cp  # noqa: F401
+            if verbose:
+                print("✓ Using cuTensorNet backend (cuquantum.tensornet)")
+        except ImportError as e:
+            msg = f"cuquantum backend unavailable: {e}"
+            if fallback_on_error:
+                warnings.warn(msg + ", falling back to 'object'")
+                selected_backend = 'object'
+                if verbose:
+                    print("⚠ Falling back to object backend")
+            else:
+                raise ImportError(msg) from e
     else:
         # Use 'object' backend explicitly
         if verbose:
             print("✓ Using object backend (pure Python)")
+
+    # ASCII character pool for subscript re-encoding (52 chars: a-z, A-Z)
+    _ASCII_POOL = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+
+    def _encode_subscripts_to_ascii(subscripts: str):
+        """Re-map Unicode subscript chars to ASCII [a-zA-Z] characters.
+
+        Cotengra generates Unicode subscripts (e.g., À, Á, i₁₂₃) for large
+        circuits. torch.einsum and numpy.einsum reject these. This function
+        creates a bijective mapping Unicode→ASCII for the chars in the subscript,
+        so it can be passed to backends that only accept ASCII.
+
+        Supports up to 52 unique index characters per einsum call.
+
+        Returns:
+            (ascii_subscripts, char_mapping) where char_mapping maps original
+            chars back if needed (currently unused but useful for debugging).
+        """
+        non_spec_chars = set(subscripts) - set(',->.0123456789')
+        all_ascii = all(c in _ASCII_POOL for c in non_spec_chars)
+        if all_ascii:
+            return subscripts  # No re-encoding needed
+
+        # Build mapping: original char → ASCII char
+        mapping = {}
+        pool_idx = 0
+        for ch in subscripts:
+            if ch in ',->.0123456789':
+                continue
+            if ch not in mapping:
+                if pool_idx >= len(_ASCII_POOL):
+                    raise ValueError(
+                        f"Too many unique subscript indices ({len(mapping)+1} > 52) "
+                        f"for ASCII re-encoding. Subscript: {subscripts[:50]}..."
+                    )
+                mapping[ch] = _ASCII_POOL[pool_idx]
+                pool_idx += 1
+
+        return ''.join(mapping.get(c, c) for c in subscripts)
 
     # Create Unicode-safe einsum using opt_einsum with selected backend
     def unicode_safe_einsum(subscripts, *operands, **kwargs):
@@ -195,7 +283,50 @@ def configure_autoray(
             # Convert back to numpy (cheap due to lazy evaluation)
             return np.asarray(result)
 
-        # For torch backend, convert numpy arrays to torch tensors
+        # For CUDA backend, move tensors to GPU then contract
+        elif selected_backend == 'cuda':
+            import numpy as np
+            import torch
+
+            # Re-encode Unicode subscripts to ASCII (torch.einsum rejects Unicode)
+            ascii_subscripts = _encode_subscripts_to_ascii(subscripts)
+
+            device = torch.device('cuda:0')
+            cuda_operands = []
+            for op in operands:
+                if isinstance(op, np.ndarray):
+                    cuda_operands.append(torch.from_numpy(op).to(device))
+                elif isinstance(op, torch.Tensor):
+                    cuda_operands.append(op.to(device))
+                else:
+                    cuda_operands.append(torch.as_tensor(op).to(device))
+
+            result = opt_einsum.contract(
+                ascii_subscripts, *cuda_operands,
+                backend='torch',
+                **kwargs_copy
+            )
+
+            if isinstance(result, torch.Tensor):
+                return result.cpu().numpy()
+            return result
+
+        # For cuquantum backend, use cupy arrays with cuTensorNet
+        elif selected_backend == 'cuquantum':
+            import numpy as np
+            import cupy as cp
+            from cuquantum.tensornet import contract as cq_contract
+
+            # Re-encode Unicode subscripts to ASCII (cuTensorNet rejects Unicode)
+            ascii_subscripts = _encode_subscripts_to_ascii(subscripts)
+
+            cp_operands = [cp.asarray(op) for op in operands]
+            result = cq_contract(ascii_subscripts, *cp_operands, **kwargs_copy)
+            if isinstance(result, cp.ndarray):
+                return cp.asnumpy(result)
+            return result
+
+        # For torch backend, convert numpy arrays to torch tensors (CPU)
         elif selected_backend == 'torch':
             import numpy as np
             import torch
@@ -220,12 +351,24 @@ def configure_autoray(
                 return result.numpy()
             return result
         else:
-            # Use opt_einsum with selected backend directly
-            return opt_einsum.contract(
+            # Use opt_einsum with selected backend directly (typically 'object')
+            import numpy as np
+            result = opt_einsum.contract(
                 subscripts, *operands,
                 backend=selected_backend,
                 **kwargs_copy
             )
+            # Fix dtype: opt_einsum's 'object' backend returns dtype=object
+            # arrays for single-tensor rearrangements. This breaks numba (used
+            # by quimb's auto-mps SVD). Convert back to the input dtype.
+            if isinstance(result, np.ndarray) and result.dtype == object:
+                input_dtypes = [
+                    op.dtype for op in operands
+                    if isinstance(op, np.ndarray) and op.dtype != object
+                ]
+                target_dtype = input_dtypes[0] if input_dtypes else np.complex128
+                result = result.astype(target_dtype)
+            return result
 
     # Register Unicode-safe einsum with autoray
     try:
@@ -242,12 +385,17 @@ def configure_autoray(
         raise RuntimeError(msg) from e
 
     if verbose:
-        if selected_backend == 'jax':
-            print("✓ autoray configured: numpy.einsum → opt_einsum (JAX backend)")
-            print("  (Best numpy interop, JIT compilation, 3-10x speedup expected)")
-        elif selected_backend == 'object':
-            print("✓ autoray configured: numpy.einsum → opt_einsum (object backend)")
-            print("  (Unicode support via pure Python, slower performance)")
+        backend_notes = {
+            'cuda': "PyTorch on GPU — fastest for large tensor contractions",
+            'cuquantum': "cuTensorNet on GPU — highly optimized tensor network solver",
+            'jax': "JAX backend — JIT compilation, 3-10x speedup expected",
+            'torch': "PyTorch on CPU",
+            'object': "pure Python — Unicode-safe, no GPU acceleration",
+        }
+        note = backend_notes.get(selected_backend, "")
+        print(f"✓ autoray configured: numpy.einsum → opt_einsum ({selected_backend} backend)")
+        if note:
+            print(f"  ({note})")
 
     return True
 

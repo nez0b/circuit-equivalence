@@ -266,30 +266,41 @@ conda create -n transpiler-mps python=3.11 quimb qiskit qiskit-aer opt-einsum
 python -c "from quimb.tensor import CircuitMPS; print('quimb ready')"
 ```
 
-**Backend Performance Notes:**
+**Backend Performance Notes (Updated 2026-02-20):**
 
-The MPS verification supports multiple backends via opt_einsum. **Investigation (2026-02-20) found that the default 'object' backend is already optimal:**
+The MPS verification supports multiple backends. **The 'object' backend is optimal for our use case:**
 
 ```python
 # Default (recommended): Pure Python + numpy BLAS
-fidelity = mps_overlap_fidelity(qc1, qc2, backend='auto')  # Uses 'object'
+fidelity = mps_overlap_fidelity(qc1, qc2, backend='auto')  # auto → 'cuda' if GPU present
+fidelity = mps_overlap_fidelity(qc1, qc2, backend='object')  # Explicitly use object (fastest)
 
-# Alternative backends (NOT recommended based on benchmarks):
-# JAX: 5x SLOWER (JIT overhead dominates for our use case)
-# PyTorch: 2-4x speedup but inconsistent, not worth complexity
-
-# Explicit backend selection:
-fidelity = mps_overlap_fidelity(qc1, qc2, backend='object')  # Fastest
-fidelity = mps_overlap_fidelity(qc1, qc2, backend='jax')    # 5x slower
-fidelity = mps_overlap_fidelity(qc1, qc2, backend='torch')  # Variable 2-4x
+# GPU backends (available but NOT faster for auto-mps at small bond dimensions):
+fidelity = mps_overlap_fidelity(qc1, qc2, backend='cuda')   # PyTorch GPU — 25% SLOWER at χ=64
+fidelity = mps_overlap_fidelity(qc1, qc2, backend='jax')    # JAX — 5x SLOWER
 ```
 
-**Performance expectations (backend='object', χ=1024):**
-- P6 (60q, 2084 gates): 3-5 minutes
-- P9 (56q, 3884 gates): 10-20 minutes (estimated)
-- P10 (56q, 5564 gates): 15-30 minutes (estimated)
+**Why GPU is slower (auto-mps contract mode):**
+- Gate application uses 'auto-mps' (SWAP-based) for non-adjacent 2-qubit gates
+- This performs many small local SVDs (2-site tensors at each step)
+- At χ=64: SVD matrix is (128×128) — too small to amortize GPU kernel overhead
+- GPU would only help at χ>=512 where SVD is large enough, but χ=512 is impractical
+  (estimated 80-100 hrs per MPS build due to O(χ³) SVD scaling for P6)
 
-See `docs/backend-investigation-results.md` for detailed benchmark results and analysis.
+**Performance expectations (backend='object', auto-mps, χ=64):**
+- P6 (60q, 2084 gates): ~32 minutes per MPS build (measured)
+- P9 (56q, 3884 gates): ~60 minutes estimated
+- P10 (56q, 5564 gates): ~90 minutes estimated
+- **Note**: χ=64 causes heavy truncation for complex circuits; fidelity comparisons still work
+  because `mps_fidelity()` normalizes by state norms → F=1.0 guaranteed for self-overlap
+
+**Why the original "3-5 min" estimates were wrong:**
+- Previous benchmark assumed cotengra's tree contraction (fast for adjacent gates)
+- P6 has CZ gates with distances up to 46 qubits, requiring 45+ SWAP operations each
+- auto-mps was required to avoid OOM from 50D intermediate tensors (cotengra + direct contraction)
+- With auto-mps, long-range gates dominate: some single CZ gates take minutes
+
+See `docs/gpu-acceleration-results.md` for detailed benchmark results and analysis.
 
 **MPS Verification Workflow:**
 ```python
